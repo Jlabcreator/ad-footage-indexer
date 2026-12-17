@@ -1,0 +1,39 @@
+# 可选：在投数码相机与电脑 SKU 词表
+# 用法：复制为 skus.yaml，在 scan / sample / run 命令中通过 --skus skus.yaml 传入
+# 不传此文件时，模型也会自动结合目录名 + 画面视觉/Logo 识别品牌与可见型号。
+
+skus:
+  - sku_id: SONY_ZVE10_II
+    category: camera_mirrorless
+    brand: Sony
+    model: ZV-E10 II
+    aliases: ["ZV-E10M2", "ZVE10二代", "索尼ZVE10M2", "zve10ii"]
+    visual_cues: "紧凑黑色或白色无军舰部微单机身，顶部有大毛毛防风麦接口与REC红点按钮"
+
+  - sku_id: FUJI_XM5
+    category: camera_mirrorless
+    brand: Fujifilm
+    model: X-M5
+    aliases: ["富士XM5", "X-M5", "富士银色复古微单"]
+    visual_cues: "银黑或全黑复古平顶机身，顶部带胶片模拟转盘，无电子取景器"
+
+  - sku_id: CANON_R50
+    category: camera_mirrorless
+    brand: Canon
+    model: EOS R50
+    aliases: ["佳能R50", "EOS R50", "青春专微"]
+    visual_cues: "白色或黑色小巧圆润带军舰部取景器的微单，正面标有 EOS R50"
+
+  - sku_id: APPLE_MBP_14
+    category: laptop_ultrabook
+    brand: Apple
+    model: MacBook Pro 14
+    aliases: ["MBP14", "苹果笔记本", "深空黑MacBook"]
+    visual_cues: "铝合金一体化机身，A面镜面苹果Logo，黑色全尺寸键盘带顶部刘海屏"
+
+  - sku_id: LENOVO_LEGION_Y9000P
+    category: laptop_gaming
+    brand: Lenovo
+    model: 拯救者 Y9000P
+    aliases: ["Y9000P", "拯救者", "LEGION"]
+    visual_cues: "A面大Y字发光Logo或侧边LEGION字样，尾部凸出双散热出风口，RGB背光键盘"

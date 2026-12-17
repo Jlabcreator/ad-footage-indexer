@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ad-footage-indexer"
+version = "0.1.0"
+description = "600GB-scale Douyin 3C ad raw footage visual understanding & cataloging pipeline powered by local CV + Google Cloud Vertex AI Batch (Gemini 3.8 Flash, Gemini 4 Neon, Gemini Embedding 2)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-genai>=1.50.0",
+    "google-cloud-storage>=2.18.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.5.0",
+    "PyYAML>=6.0.2",
+    "python-dotenv>=1.0.1",
+    "opencv-python-headless>=4.10.0",
+    "Pillow>=10.4.0",
+    "numpy>=1.26.0",
+    "typer>=0.12.5",
+    "rich>=13.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.7.0",
+]
+
+[project.scripts]
+adindex = "ad_footage_indexer.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ad_footage_indexer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/ad_footage_indexer/cli.py" = ["B008"]
+

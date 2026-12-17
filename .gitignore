@@ -1,0 +1,19 @@
+# Environments & secrets
+.venv/
+.env
+config.yaml
+skus.yaml
+
+# Pipeline checkpoints, temporary proxies & exports
+.adindex_work/
+adindex_output/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.DS_Store

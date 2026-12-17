@@ -1,0 +1,69 @@
+# ad-footage-indexer 管线配置文件
+# 复制为 config.yaml 并按需修改
+
+models:
+  # L2 全量主力模型（Vertex AI Batch 享 5 折；2026-12-31 前 3.8 Flash 为首发优惠价）
+  flash_model: gemini-3.8-flash
+  flash_thinking_level: LOW          # LOW / MEDIUM / HIGH（3.8 Flash 不支持 MINIMAL）
+  flash_max_output_tokens: 4096
+
+  # L3 疑难/高潜爆款二审旗舰模型（支持 gemini-4-neon 或 gemini-4-carbon）
+  frontier_model: gemini-4-neon
+  frontier_thinking_level: MEDIUM    # LOW / MEDIUM / HIGH / XHIGH（默认 HIGH 较贵，MEDIUM 性价比最佳）
+  frontier_max_output_tokens: 8192
+
+  # L4 统一多模态向量模型（支持 128~3072 维，1536 维为 MRL 精度与体积最优甜点）
+  embedding_model: gemini-embedding-2
+  embedding_dim: 1536
+  # contact_sheet（推荐）：2x2 关键帧拼图 + 结构化文本摘要，费用约原生视频向量的 1/15 且极稳定
+  # video：直接发送轻量代理视频 + 文本摘要（适合需要细微动作相似检索时开启）
+  embedding_media: contact_sheet
+
+preprocess:
+  # 本地并行预处理线程数（0 表示自动按 CPU 核心数分配）
+  workers: 0
+  # L2 初筛代理规格（600GB 原片可压缩至约 3~8GB）
+  l2_video_height: 480
+  l2_video_fps: 2.0
+  l2_video_crf: 30
+  l2_image_max_dim: 1024
+  l2_image_quality: 82
+
+  # L3 旗舰二审高清代理规格（仅对升级的 ~15% 素材生成）
+  l3_video_height: 720
+  l3_video_fps: 4.0
+  l3_video_crf: 25
+  l3_image_max_dim: 1600
+  l3_image_quality: 90
+
+  # 2x2 关键帧拼图规格（供 Embedding 2 与快速人工抽检预览）
+  contact_sheet_tile_width: 480
+  contact_sheet_quality: 82
+
+escalation:
+  enabled: true
+  # 最多升级比例（默认 15%），按疑难/价值优先级排序截断，精准控预算
+  max_ratio: 0.15
+  # 产品型号置信度低于此值则进入二审候选
+  confidence_threshold: 0.78
+  # 抖音前3秒视觉钩子分 >= 此值则进入二审精判（确保爆款钩子最准）
+  hook_score_threshold: 8
+  # 当 CV 清晰度良好但 L2 标为废片（或反之）时进入二审仲裁
+  recheck_borderline_rejects: true
+
+clustering:
+  # 感知哈希汉明距离阈值（0~64，越小越严，<= 8 视为连拍/高度相似帧）
+  phash_max_distance: 8
+  # Gemini Embedding 2 余弦相似度阈值（>= 0.90 视为同场景连拍/重复镜头簇）
+  embedding_similarity_threshold: 0.90
+  # 是否要求同一产品大类内才聚为一簇（避免把不同产品误合并）
+  require_same_category: true
+
+cloud:
+  upload_workers: 16
+  batch_poll_interval_sec: 30
+  batch_max_rows_per_job: 50000
+  # 全量导出成功后自动删除本次作业在 GCS 桶内生成的临时代理与 JSONL，避免持续存储费
+  auto_cleanup_gcs: true
+  # 跳过过小/隐藏/损坏文件
+  min_file_size_bytes: 10240
