@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import platform
+import shutil
+import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -19,7 +23,7 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from ad_footage_indexer.clustering import cluster_retakes
+from ad_footage_indexer.clustering import cluster_retakes, select_l1_phash_pre_dedup
 from ad_footage_indexer.config import AppConfig
 from ad_footage_indexer.escalation import (
     merge_l2_and_l3,
@@ -32,6 +36,7 @@ from ad_footage_indexer.preprocess import (
     build_l3_proxy_for_asset,
     ensure_ffmpeg_available,
     preprocess_batch_parallel,
+    resolve_video_encoder,
 )
 from ad_footage_indexer.prompts import (
     build_embedding_summary_text,
@@ -52,7 +57,11 @@ from ad_footage_indexer.schemas import (
     VLMAnnotation,
     parse_vlm_json,
 )
-from ad_footage_indexer.state import StateStore
+from ad_footage_indexer.state import (
+    StateStore,
+    resolve_work_path,
+    to_portable_work_path,
+)
 from ad_footage_indexer.vertex_runner import (
     GeminiRunner,
     build_embedding_batch_jsonl_line,
@@ -118,15 +127,22 @@ def _run_local_preprocess_for_assets(
     cfg: AppConfig,
     console: Console,
 ) -> tuple[int, int]:
-    """Run parallel local CPU FFprobe + OpenCV + FFmpeg L2 proxy & contact sheet generation."""
+    """Run parallel local CPU/GPU FFprobe + OpenCV + FFmpeg L2 proxy & contact sheet generation."""
     if not assets:
         return 0, 0
+
+    ffmpeg_bin, _ = ensure_ffmpeg_available()
+    enc = resolve_video_encoder(ffmpeg_bin, cfg.preprocess.encoder)
+    console.print(
+        f"L1 预处理启动：视频编码器 [bold green]{enc}[/bold green] | "
+        f"并行线程 {cfg.preprocess.resolved_workers()} | HDR→SDR={'开' if cfg.preprocess.hdr_to_sdr else '关'}"
+    )
 
     ok_cnt = 0
     err_cnt = 0
     with Progress(
         SpinnerColumn(),
-        TextColumn("[bold blue]L1 本地预处理 (FFmpeg + CV)[/bold blue]"),
+        TextColumn(f"[bold blue]L1 本地预处理 ({enc} + CV)[/bold blue]"),
         BarColumn(),
         MofNCompleteColumn(),
         TimeElapsedColumn(),
@@ -142,8 +158,8 @@ def _run_local_preprocess_for_assets(
                     status="preprocessed",
                     media_meta_json=res.media.model_dump_json(),
                     cv_metrics_json=res.cv.model_dump_json(),
-                    l2_proxy_local_path=str(res.l2_proxy_path),
-                    contact_sheet_local_path=str(res.contact_sheet_path),
+                    l2_proxy_local_path=to_portable_work_path(res.l2_proxy_path, work_dir),
+                    contact_sheet_local_path=to_portable_work_path(res.contact_sheet_path, work_dir),
                     error_message=None,
                 )
                 ok_cnt += 1
@@ -160,8 +176,215 @@ def _run_local_preprocess_for_assets(
     return ok_cnt, err_cnt
 
 
-def run_sample_preview(
+def _run_l1_pre_dedup_stage(
+    store: StateStore,
+    cfg: AppConfig,
+    console: Console,
+    enabled_override: bool | None = None,
+) -> int:
+    """Offline L1.5 conservative pHash pre-dedup to skip near-identical burst retakes before cloud upload."""
+    enabled = cfg.preprocess.l1_pre_dedup if enabled_override is None else enabled_override
+    if not enabled:
+        # Restore any previously pre-deduped rows back to preprocessed if user explicitly disabled pre-dedup
+        prev_skipped = store.fetch_assets("status = 'l1_dedup_skipped'")
+        if prev_skipped:
+            store.bulk_update_assets(
+                [(a["asset_id"], {"status": "preprocessed", "l1_dedup_rep_id": None}) for a in prev_skipped]
+            )
+        return 0
+
+    candidates = store.fetch_assets(
+        "status = 'preprocessed' AND media_meta_json IS NOT NULL AND cv_metrics_json IS NOT NULL"
+    )
+    if len(candidates) < 2:
+        return 0
+
+    items: list[tuple[str, str, LocalMediaMeta, LocalCVMetrics]] = []
+    for a in candidates:
+        items.append(
+            (
+                a["asset_id"],
+                a["local_rel_path"],
+                LocalMediaMeta.model_validate_json(a["media_meta_json"]),
+                LocalCVMetrics.model_validate_json(a["cv_metrics_json"]),
+            )
+        )
+
+    skipped_to_rep = select_l1_phash_pre_dedup(
+        items,
+        max_distance=cfg.preprocess.l1_pre_dedup_phash_distance,
+        max_duration_diff_sec=cfg.preprocess.l1_pre_dedup_max_duration_diff_sec,
+    )
+    if skipped_to_rep:
+        store.bulk_update_assets(
+            [
+                (aid, {"status": "l1_dedup_skipped", "l1_dedup_rep_id": rep_id})
+                for aid, rep_id in skipped_to_rep.items()
+            ]
+        )
+        pct = len(skipped_to_rep) / max(len(candidates), 1) * 100.0
+        console.print(
+            f"L1.5 本地 pHash 预去重（汉明距离 ≤ {cfg.preprocess.l1_pre_dedup_phash_distance}）："
+            f"合并 [bold green]{len(skipped_to_rep):,}[/bold green] / {len(candidates):,} 条同目录近完全连拍"
+            f"（省约 [green]{pct:.1f}%[/green] 云端 Token，导出时自动回填完整记录）。"
+        )
+    return len(skipped_to_rep)
+
+
+def _dir_size_bytes(directory: Path) -> int:
+    if not directory.exists():
+        return 0
+    total = 0
+    for p in directory.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def run_offline_prep_stage(
     input_dir: Path,
+    work_dir: Path,
+    cfg: AppConfig,
+    console: Console,
+    pre_dedup: bool | None = None,
+) -> dict[str, Any]:
+    """100% offline L1+L1.5 preparation (ideal for running on Windows where 600GB raw footage lives).
+
+    Produces a portable, OS-independent handoff directory (`work_dir`) containing `state.db`,
+    `proxies_l2/`, `contact_sheets/`, and `handoff_manifest.json` ready to transfer to Mac.
+    """
+    summary, _est = run_scan_stage(input_dir, work_dir, cfg, console)
+    store = StateStore(work_dir / "state.db")
+    _get_or_create_run_id(store)
+
+    pending_pre = store.fetch_assets("status = 'scanned'")
+    ok_cnt = 0
+    err_cnt = 0
+    if pending_pre:
+        ok_cnt, err_cnt = _run_local_preprocess_for_assets(pending_pre, store, work_dir, cfg, console)
+    else:
+        console.print("所有素材已完成 L1 本地预处理。")
+
+    dedup_skipped = _run_l1_pre_dedup_stage(store, cfg, console, enabled_override=pre_dedup)
+
+    counts = store.count_by_status()
+    active_rows = store.fetch_assets(
+        "status IN ('preprocessed', 'uploaded', 'l2_done', 'l3_done', 'embedded') AND l2_proxy_local_path IS NOT NULL"
+    )
+    proxy_bytes = (
+        _dir_size_bytes(work_dir / "proxies_l2")
+        + _dir_size_bytes(work_dir / "contact_sheets")
+        + (work_dir / "state.db").stat().st_size
+    )
+    ffmpeg_bin, _ = ensure_ffmpeg_available()
+    manifest = {
+        "schema_version": "0.2.0",
+        "run_id": store.get_meta("run_id"),
+        "source_os": platform.system(),
+        "source_input_dir": str(input_dir.resolve()),
+        "encoder_used": resolve_video_encoder(ffmpeg_bin, cfg.preprocess.encoder),
+        "created_at_epoch": round(time.time(), 1),
+        "total_scanned": summary.total_files,
+        "raw_total_gb": round(summary.total_gb, 2),
+        "newly_preprocessed_ok": ok_cnt,
+        "newly_preprocessed_err": err_cnt,
+        "active_for_cloud_count": len(active_rows),
+        "l1_dedup_skipped_count": counts.get("l1_dedup_skipped", 0) or dedup_skipped,
+        "error_count": counts.get("error", 0),
+        "handoff_size_gb": round(proxy_bytes / (1024**3), 3),
+        "status_breakdown": counts,
+    }
+    store.set_meta("source_os", platform.system())
+    (work_dir / "handoff_manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return manifest
+
+
+def estimate_work_dir_cost(work_dir: Path, cfg: AppConfig) -> tuple[dict[str, Any], CostEstimate]:
+    """Compute exact cloud cost estimate directly from a prepared portable work_dir (no raw drive needed)."""
+    db_path = work_dir / "state.db"
+    if not db_path.exists():
+        raise RuntimeError(f"未找到便携状态库：{db_path}。请先在素材机运行 `adindex prep`。")
+    store = StateStore(db_path)
+    active = store.fetch_assets(
+        "status IN ('preprocessed', 'uploaded', 'l2_done', 'l3_done', 'embedded') AND l2_proxy_local_path IS NOT NULL"
+    )
+    skipped_cnt = len(store.fetch_assets("status = 'l1_dedup_skipped'"))
+    err_cnt = len(store.fetch_assets("status = 'error'"))
+    if not active:
+        raise RuntimeError("state.db 中没有已预处理的待上云素材。")
+
+    vids = 0
+    imgs = 0
+    vid_bytes = 0
+    img_bytes = 0
+    total_vid_dur = 0.0
+    missing_files = 0
+    for a in active:
+        l2_p = resolve_work_path(work_dir, a.get("l2_proxy_local_path"), "proxies_l2")
+        if not l2_p or not l2_p.exists():
+            missing_files += 1
+        if a["media_type"] == "video":
+            vids += 1
+            vid_bytes += int(a["file_size_bytes"])
+            if a.get("media_meta_json"):
+                try:
+                    total_vid_dur += LocalMediaMeta.model_validate_json(a["media_meta_json"]).duration_sec
+                except Exception:  # noqa: BLE001
+                    total_vid_dur += 7.5
+        else:
+            imgs += 1
+            img_bytes += int(a["file_size_bytes"])
+
+    avg_dur = round(total_vid_dur / vids, 2) if vids > 0 else 7.5
+    fake_summary = ScanSummary(
+        root_dir=work_dir.resolve(),
+        total_files=len(active),
+        video_count=vids,
+        image_count=imgs,
+        total_bytes=vid_bytes + img_bytes,
+        video_bytes=vid_bytes,
+        image_bytes=img_bytes,
+        skipped_small_or_hidden=skipped_cnt,
+        top_folders={},
+    )
+    est = estimate_run_cost(fake_summary, cfg, avg_video_sec=avg_dur)
+    actual_proxy_bytes = _dir_size_bytes(work_dir / "proxies_l2") + _dir_size_bytes(work_dir / "contact_sheets")
+    if actual_proxy_bytes > 0:
+        est.est_proxy_gb = round(actual_proxy_bytes / (1024**3), 2)
+    info = {
+        "active_count": len(active),
+        "video_count": vids,
+        "image_count": imgs,
+        "l1_dedup_skipped": skipped_cnt,
+        "error_count": err_cnt,
+        "missing_proxy_files": missing_files,
+        "avg_video_sec": avg_dur,
+        "source_os": store.get_meta("source_os", "unknown"),
+        "source_input_dir": store.get_meta("input_dir", ""),
+    }
+    return info, est
+
+
+def _resolve_raw_source_path(asset: dict[str, Any], source_root: Path | None = None) -> Path | None:
+    """Return an existing local raw source Path if accessible on this machine, else None."""
+    p = Path(asset["local_abs_path"])
+    if p.exists():
+        return p
+    if source_root is not None and asset.get("local_rel_path"):
+        cand = source_root / Path(*str(asset["local_rel_path"]).replace("\\", "/").split("/"))
+        if cand.exists():
+            return cand
+    return None
+
+
+def run_sample_preview(
+    input_dir: Path | None,
     work_dir: Path,
     cfg: AppConfig,
     console: Console,
@@ -170,26 +393,48 @@ def run_sample_preview(
     run_embedding: bool = True,
     concurrency: int = 6,
     runner: GeminiRunner | None = None,
+    source_root: Path | None = None,
 ) -> Path:
-    """Step 2: Stratified 20-clip online dry-run preview to verify accuracy before full 600GB Batch."""
+    """Step 2: Stratified 20-clip online dry-run preview (works with raw input_dir OR portable work_dir!)."""
     store = StateStore(work_dir / "state.db")
-    all_assets = store.fetch_assets()
+    all_assets = store.fetch_assets("status != 'l1_dedup_skipped' AND status != 'error'")
     if not all_assets:
+        if input_dir is None:
+            raise RuntimeError(
+                f"未提供原素材目录，且 {work_dir / 'state.db'} 中无已预处理素材。"
+                "请先在 Windows 运行 `adindex prep`，或传入原素材目录路径。"
+            )
         run_scan_stage(input_dir, work_dir, cfg, console)
-        all_assets = store.fetch_assets()
+        all_assets = store.fetch_assets("status != 'l1_dedup_skipped' AND status != 'error'")
 
     sample_assets = select_stratified_sample(all_assets, count=count)
-    need_pre = [a for a in sample_assets if a["status"] == "scanned" or not a.get("l2_proxy_local_path")]
+    need_pre = [
+        a
+        for a in sample_assets
+        if a["status"] == "scanned"
+        or not (
+            (p := resolve_work_path(work_dir, a.get("l2_proxy_local_path"), "proxies_l2")) is not None
+            and p.exists()
+        )
+    ]
     if need_pre:
         _run_local_preprocess_for_assets(need_pre, store, work_dir, cfg, console)
 
     refreshed = [store.get_asset(a["asset_id"]) for a in sample_assets]
-    ready = [a for a in refreshed if a and a.get("media_meta_json") and a.get("l2_proxy_local_path")]
+    ready = []
+    for a in refreshed:
+        if not a or not a.get("media_meta_json"):
+            continue
+        l2_p = resolve_work_path(work_dir, a.get("l2_proxy_local_path"), "proxies_l2")
+        if l2_p and l2_p.exists():
+            ready.append(a)
     if not ready:
-        raise RuntimeError("抽样素材全部预处理失败，请检查源文件与 FFmpeg 环境。")
+        raise RuntimeError("抽样素材全部预处理失败或代理文件缺失，请检查 work_dir / proxies_l2。")
 
     client = runner or GeminiRunner(cfg)
-    ffmpeg_bin, _ = ensure_ffmpeg_available()
+    ffmpeg_bin = shutil.which("ffmpeg")
+    hw_encoder = resolve_video_encoder(ffmpeg_bin, cfg.preprocess.encoder) if ffmpeg_bin else "libx264"
+    hw_sem = threading.Semaphore(cfg.preprocess.hw_max_sessions) if hw_encoder == "h264_nvenc" else None
 
     results: list[EnrichedAssetRecord] = []
     embeddings: dict[str, list[float]] = {}
@@ -197,7 +442,10 @@ def run_sample_preview(
     def _process_one(a: dict[str, Any]) -> tuple[EnrichedAssetRecord, list[float] | None]:
         media = LocalMediaMeta.model_validate_json(a["media_meta_json"])
         cv = LocalCVMetrics.model_validate_json(a["cv_metrics_json"])
-        l2_path = Path(a["l2_proxy_local_path"])
+        l2_path = resolve_work_path(work_dir, a.get("l2_proxy_local_path"), "proxies_l2")
+        assert l2_path is not None and l2_path.exists()
+        cs_path = resolve_work_path(work_dir, a.get("contact_sheet_local_path"), "contact_sheets") or l2_path
+
         prompt_l2 = build_l2_prompt(a, media, cv, cfg.skus)
         l2_ann, _ = client.analyze_online_bytes(
             media_path=l2_path,
@@ -218,7 +466,23 @@ def run_sample_preview(
             if dec is not None:
                 escalated = True
                 esc_reasons = dec.reasons
-                l3_path = build_l3_proxy_for_asset(a, work_dir, cfg.preprocess, ffmpeg_bin=ffmpeg_bin)
+                # Split-machine friendly L3 proxy resolution
+                existing_l3 = resolve_work_path(work_dir, a.get("l3_proxy_local_path"), "proxies_l3")
+                raw_src = _resolve_raw_source_path(a, source_root)
+                if existing_l3 and existing_l3.exists():
+                    l3_path = existing_l3
+                elif raw_src is not None and (a["media_type"] == "image" or ffmpeg_bin):
+                    l3_path = build_l3_proxy_for_asset(
+                        a,
+                        work_dir,
+                        cfg.preprocess,
+                        ffmpeg_bin=ffmpeg_bin or "ffmpeg",
+                        source_root=source_root,
+                        encoder=hw_encoder,
+                        hw_semaphore=hw_sem,
+                    )
+                else:
+                    l3_path = l2_path
                 prompt_l3 = build_l3_escalation_prompt(a, media, cv, l2_ann, esc_reasons, cfg.skus)
                 l3_ann, _ = client.analyze_online_bytes(
                     media_path=l3_path,
@@ -234,11 +498,7 @@ def run_sample_preview(
 
         vec: list[float] | None = None
         if run_embedding:
-            embed_path = (
-                Path(a["contact_sheet_local_path"])
-                if cfg.models.embedding_media == "contact_sheet"
-                else l2_path
-            )
+            embed_path = cs_path if cfg.models.embedding_media == "contact_sheet" else l2_path
             summary_txt = build_embedding_summary_text(a, media, cv, final_ann)
             vec = client.embed_online_bytes(
                 media_path=embed_path,
@@ -343,22 +603,55 @@ def run_full_batch_pipeline(
     gcs: GCSManager | None = None,
     runner: GeminiRunner | None = None,
 ) -> ExportPaths:
-    """Step 3: Full 600GB resumable Vertex AI Batch pipeline (L1 -> GCS -> L2 Flash -> L3 Neon -> L4 Embed -> Export -> Cleanup)."""
-    store = StateStore(work_dir / "state.db")
-    run_id = _get_or_create_run_id(store)
-    gcs_run_prefix = f"{cfg.cloud.gcs_prefix.strip('/')}/{run_id}"
-
-    # Stage 1: Scan & Local L1 Preprocessing
-    console.rule("[bold cyan]Stage 1/6: 扫描与本地 CPU 预处理 (FFmpeg + OpenCV + pHash)[/bold cyan]")
+    """Step 3: Single-machine full 600GB resumable Vertex AI Batch pipeline (L1 -> GCS -> L2 -> L3 -> L4 -> Export -> Cleanup)."""
+    # Stage 1: Scan + Local L1 Preprocessing + optional L1.5 pHash pre-dedup
+    console.rule("[bold cyan]Stage 1/6: 扫描与本地预处理 (FFmpeg GPU/CPU + OpenCV + pHash)[/bold cyan]")
     run_scan_stage(input_dir, work_dir, cfg, console, output_dir=output_dir)
+    store = StateStore(work_dir / "state.db")
     pending_pre = store.fetch_assets("status = 'scanned'")
     if pending_pre:
         ok_cnt, err_cnt = _run_local_preprocess_for_assets(pending_pre, store, work_dir, cfg, console)
         console.print(f"L1 预处理完成: 成功 [green]{ok_cnt}[/green]，失败 [red]{err_cnt}[/red]")
     else:
         console.print("所有素材已完成 L1 预处理，直接断点续跑。")
+    _run_l1_pre_dedup_stage(store, cfg, console)
 
-    # Stage 2: Parallel GCS Upload of L2 proxies & contact sheets
+    return run_cloud_batch_pipeline(
+        work_dir=work_dir,
+        output_dir=output_dir,
+        cfg=cfg,
+        console=console,
+        keep_gcs=keep_gcs,
+        skip_escalation=skip_escalation,
+        skip_embedding=skip_embedding,
+        source_root=input_dir,
+        gcs=gcs,
+        runner=runner,
+    )
+
+
+def run_cloud_batch_pipeline(
+    work_dir: Path,
+    output_dir: Path,
+    cfg: AppConfig,
+    console: Console,
+    keep_gcs: bool = False,
+    skip_escalation: bool = False,
+    skip_embedding: bool = False,
+    source_root: Path | None = None,
+    gcs: GCSManager | None = None,
+    runner: GeminiRunner | None = None,
+) -> ExportPaths:
+    """Stages 2-6: Run Vertex AI Batch L2 -> L3 -> L4 -> Export -> GCS Cleanup directly from a portable work_dir.
+
+    Designed for Windows offline L1 (`adindex prep`) -> Mac clean-network cloud execution (`adindex cloud`).
+    Works with zero raw 600GB drive attached and zero FFmpeg required on the cloud control machine.
+    """
+    store = StateStore(work_dir / "state.db")
+    run_id = _get_or_create_run_id(store)
+    gcs_run_prefix = f"{cfg.cloud.gcs_prefix.strip('/')}/{run_id}"
+
+    # Stage 2: Parallel GCS Upload of L2 proxies & contact sheets (skips l1_dedup_skipped)
     console.rule("[bold cyan]Stage 2/6: 上传压缩代理到 GCS 存储桶[/bold cyan]")
     gcs_mgr = gcs or GCSManager(bucket_name=cfg.cloud.gcs_bucket, project=cfg.cloud.gcp_project)
     llm_runner = runner or GeminiRunner(cfg)
@@ -367,26 +660,35 @@ def run_full_batch_pipeline(
         "status IN ('preprocessed', 'uploaded', 'l2_done', 'l3_done', 'embedded') AND l2_proxy_local_path IS NOT NULL"
     )
     if not ready_for_upload:
-        raise RuntimeError("没有可上传的已预处理素材。")
+        raise RuntimeError("没有可上传的已预处理素材（请先运行 `adindex prep` 或检查 work_dir/state.db）。")
 
     upload_items: list[tuple[Path, str, str]] = []
     asset_l2_blob: dict[str, str] = {}
     asset_cs_blob: dict[str, str] = {}
+    missing_local: list[str] = []
     for a in ready_for_upload:
         aid = a["asset_id"]
-        l2_local = Path(a["l2_proxy_local_path"])
+        l2_local = resolve_work_path(work_dir, a.get("l2_proxy_local_path"), "proxies_l2")
+        if l2_local is None or not l2_local.exists():
+            missing_local.append(f"{aid} -> {a.get('l2_proxy_local_path')}")
+            continue
         l2_blob = f"{gcs_run_prefix}/proxies_l2/{l2_local.name}"
         asset_l2_blob[aid] = l2_blob
         upload_items.append((l2_local, l2_blob, _mime_for_path(l2_local.name)))
 
-        cs_local_str = a.get("contact_sheet_local_path") or ""
-        if cs_local_str and Path(cs_local_str) != l2_local:
-            cs_local = Path(cs_local_str)
+        cs_local = resolve_work_path(work_dir, a.get("contact_sheet_local_path"), "contact_sheets")
+        if cs_local is not None and cs_local.exists() and cs_local.resolve() != l2_local.resolve():
             cs_blob = f"{gcs_run_prefix}/contact_sheets/{cs_local.name}"
             asset_cs_blob[aid] = cs_blob
             upload_items.append((cs_local, cs_blob, _mime_for_path(cs_local.name)))
         else:
             asset_cs_blob[aid] = l2_blob
+
+    if missing_local:
+        preview = "\n  ".join(missing_local[:5])
+        raise RuntimeError(
+            f"在 {work_dir} 中缺失 {len(missing_local)} 个本地代理文件（请确认已完整拷贝 proxies_l2/ 和 contact_sheets/）：\n  {preview}"
+        )
 
     with Progress(
         SpinnerColumn(),
@@ -537,43 +839,84 @@ def run_full_batch_pipeline(
 
         need_l3 = store.fetch_assets("l3_selected = 1 AND l3_annotation_json IS NULL")
         if need_l3:
-            ffmpeg_bin, _ = ensure_ffmpeg_available()
-            # Generate 720p@4fps / 1600px L3 proxies ONLY for escalated subset
+            ffmpeg_bin = shutil.which("ffmpeg")
+            hw_encoder = resolve_video_encoder(ffmpeg_bin, cfg.preprocess.encoder) if ffmpeg_bin else "libx264"
+            hw_sem = threading.Semaphore(cfg.preprocess.hw_max_sessions) if hw_encoder == "h264_nvenc" else None
+
+            # Partition L3 assets into: already have L3 proxy / can build L3 from raw source / split-machine reuse L2 GCS URI
+            to_build_l3: list[dict[str, Any]] = []
             l3_upload_items: list[tuple[Path, str, str]] = []
             aid_to_l3_blob: dict[str, str] = {}
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[bold magenta]生成 L3 高清代理 (720p@4fps / 1600px)[/bold magenta]"),
-                BarColumn(),
-                MofNCompleteColumn(),
-                console=console,
-            ) as progress:
-                task = progress.add_task("l3_proxy", total=len(need_l3))
-                with ThreadPoolExecutor(max_workers=cfg.preprocess.resolved_workers()) as pool:
-                    fut_map = {
-                        pool.submit(build_l3_proxy_for_asset, a, work_dir, cfg.preprocess, ffmpeg_bin): a
-                        for a in need_l3
-                    }
-                    for fut in as_completed(fut_map):
-                        a = fut_map[fut]
-                        l3_path = fut.result()
-                        blob = f"{gcs_run_prefix}/proxies_l3/{l3_path.name}"
-                        aid_to_l3_blob[a["asset_id"]] = blob
-                        l3_upload_items.append((l3_path, blob, _mime_for_path(l3_path.name)))
-                        store.update_asset(a["asset_id"], l3_proxy_local_path=str(l3_path))
-                        progress.advance(task)
+            reused_l2_updates: list[tuple[str, dict[str, Any]]] = []
 
-            l3_uploaded = gcs_mgr.upload_files_parallel(
-                l3_upload_items,
-                prefix_for_skip=f"{gcs_run_prefix}/proxies_l3/",
-                max_workers=cfg.cloud.upload_workers,
-            )
-            store.bulk_update_assets(
-                [
-                    (aid, {"l3_proxy_gcs_uri": l3_uploaded[blob]})
-                    for aid, blob in aid_to_l3_blob.items()
-                ]
-            )
+            for a in need_l3:
+                existing_l3 = resolve_work_path(work_dir, a.get("l3_proxy_local_path"), "proxies_l3")
+                if existing_l3 and existing_l3.exists():
+                    blob = f"{gcs_run_prefix}/proxies_l3/{existing_l3.name}"
+                    aid_to_l3_blob[a["asset_id"]] = blob
+                    l3_upload_items.append((existing_l3, blob, _mime_for_path(existing_l3.name)))
+                    continue
+                raw_src = _resolve_raw_source_path(a, source_root)
+                if raw_src is not None and (a["media_type"] == "image" or ffmpeg_bin):
+                    to_build_l3.append(a)
+                else:
+                    # Split-machine Mac mode: reuse already-uploaded L2 proxy URI for Gemini 4 Neon adjudication!
+                    reused_l2_updates.append((a["asset_id"], {"l3_proxy_gcs_uri": a["l2_proxy_gcs_uri"]}))
+
+            if reused_l2_updates:
+                store.bulk_update_assets(reused_l2_updates)
+                console.print(
+                    f"[cyan]跨机模式（本机未挂载原片或无 FFmpeg）[/cyan]：{len(reused_l2_updates)} 条 L3 二审素材"
+                    f"自动复用已上传的 L2 代理提交 {cfg.models.frontier_model} 精判。"
+                )
+
+            if to_build_l3:
+                with Progress(
+                    SpinnerColumn(),
+                    TextColumn("[bold magenta]生成 L3 高清代理 (720p@4fps / 1600px)[/bold magenta]"),
+                    BarColumn(),
+                    MofNCompleteColumn(),
+                    console=console,
+                ) as progress:
+                    task = progress.add_task("l3_proxy", total=len(to_build_l3))
+                    with ThreadPoolExecutor(max_workers=cfg.preprocess.resolved_workers()) as pool:
+                        fut_map = {
+                            pool.submit(
+                                build_l3_proxy_for_asset,
+                                a,
+                                work_dir,
+                                cfg.preprocess,
+                                ffmpeg_bin or "ffmpeg",
+                                source_root,
+                                hw_encoder,
+                                hw_sem,
+                            ): a
+                            for a in to_build_l3
+                        }
+                        for fut in as_completed(fut_map):
+                            a = fut_map[fut]
+                            l3_path = fut.result()
+                            blob = f"{gcs_run_prefix}/proxies_l3/{l3_path.name}"
+                            aid_to_l3_blob[a["asset_id"]] = blob
+                            l3_upload_items.append((l3_path, blob, _mime_for_path(l3_path.name)))
+                            store.update_asset(
+                                a["asset_id"],
+                                l3_proxy_local_path=to_portable_work_path(l3_path, work_dir),
+                            )
+                            progress.advance(task)
+
+            if l3_upload_items:
+                l3_uploaded = gcs_mgr.upload_files_parallel(
+                    l3_upload_items,
+                    prefix_for_skip=f"{gcs_run_prefix}/proxies_l3/",
+                    max_workers=cfg.cloud.upload_workers,
+                )
+                store.bulk_update_assets(
+                    [
+                        (aid, {"l3_proxy_gcs_uri": l3_uploaded[blob]})
+                        for aid, blob in aid_to_l3_blob.items()
+                    ]
+                )
 
             need_l3_ready = store.fetch_assets("l3_selected = 1 AND l3_annotation_json IS NULL AND l3_proxy_gcs_uri IS NOT NULL")
             jsonl_l3: list[str] = []
@@ -744,9 +1087,31 @@ def run_export_from_state(
 ) -> ExportPaths:
     """Run hybrid pHash + embedding retake clustering and export the full Agent bundle from state.db."""
     store = StateStore(work_dir / "state.db")
-    rows = store.fetch_assets("final_annotation_json IS NOT NULL")
-    if not rows:
+    primary_rows = store.fetch_assets("final_annotation_json IS NOT NULL")
+    if not primary_rows:
         raise RuntimeError("state.db 中尚无已标注完成的素材，无法导出。")
+
+    # Hydrate L1.5 pre-dedup skipped burst retakes from their cloud-annotated representative
+    rep_by_id = {r["asset_id"]: r for r in primary_rows}
+    skipped_rows = store.fetch_assets(
+        "status = 'l1_dedup_skipped' AND l1_dedup_rep_id IS NOT NULL AND media_meta_json IS NOT NULL"
+    )
+    hydrated_rows: list[dict[str, Any]] = []
+    for s in skipped_rows:
+        rep = rep_by_id.get(s["l1_dedup_rep_id"])
+        if not rep:
+            continue
+        merged = dict(s)
+        merged["final_annotation_json"] = rep["final_annotation_json"]
+        merged["embedding_json"] = rep.get("embedding_json")
+        merged["l2_model"] = rep.get("l2_model") or ""
+        merged["l3_annotation_json"] = None  # Sibling itself was not sent to L3
+        merged["l3_reasons_json"] = "[]"
+        merged["l3_model"] = ""
+        merged["embedding_model"] = rep.get("embedding_model") or ""
+        hydrated_rows.append(merged)
+
+    rows = primary_rows + hydrated_rows
 
     parsed: list[tuple[dict[str, Any], LocalMediaMeta, LocalCVMetrics, VLMAnnotation, list[float] | None]] = []
     embeddings_by_id: dict[str, list[float]] = {}
@@ -793,6 +1158,7 @@ def run_export_from_state(
                 cluster_id=c_ass.cluster_id,
                 cluster_size=c_ass.cluster_size,
                 is_cluster_best=c_ass.is_cluster_best,
+                l1_dedup_rep_id=r.get("l1_dedup_rep_id") or "",
                 l2_model=r.get("l2_model") or "",
                 l3_escalated=bool(r.get("l3_annotation_json")),
                 l3_reasons=json.loads(r.get("l3_reasons_json") or "[]"),
@@ -808,6 +1174,7 @@ def run_export_from_state(
         output_dir=output_dir,
         embedding_model=cfg.models.embedding_model,
         embedding_dim=cfg.models.embedding_dim,
+        export_lancedb=cfg.cloud.export_lancedb,
     )
 
     tbl = Table(title="Agent 完整数据包已导出", show_header=True)
@@ -817,6 +1184,8 @@ def run_export_from_state(
     tbl.add_row("SQLite + FTS5 索引库", str(paths.sqlite_path))
     tbl.add_row("多模态向量矩阵 (NPZ)", str(paths.embeddings_npz_path))
     tbl.add_row("向量行号映射 JSON", str(paths.embeddings_index_path))
+    if paths.lancedb_dir is not None:
+        tbl.add_row("LanceDB 混合检索库", str(paths.lancedb_dir))
     tbl.add_row("库存统计 JSON", str(paths.summary_json_path))
     tbl.add_row("下游混剪 Agent 说明书", str(paths.agent_guide_path))
     console.print(tbl)

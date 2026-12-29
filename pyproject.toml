@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ad-footage-indexer"
-version = "0.1.0"
-description = "600GB-scale Douyin 3C ad raw footage visual understanding & cataloging pipeline powered by local CV + Google Cloud Vertex AI Batch (Gemini 3.8 Flash, Gemini 4 Neon, Gemini Embedding 2)."
+version = "0.2.0"
+description = "600GB-scale Douyin 3C ad raw footage visual understanding & cataloging pipeline powered by local CV/GPU + Google Cloud Vertex AI Batch (Gemini 3.8 Flash, Gemini 4 Neon, Gemini Embedding 2)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -23,6 +23,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+lancedb = [
+    "lancedb>=0.15.0",
+    "pyarrow>=17.0.0",
+]
 dev = [
     "pytest>=8.3.0",
     "ruff>=0.7.0",

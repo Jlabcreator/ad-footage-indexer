@@ -1,12 +1,16 @@
 # Environments & secrets
 .venv/
+.venv_l1/
 .env
+*-sa.json
+*service-account*.json
 config.yaml
 skus.yaml
 
 # Pipeline checkpoints, temporary proxies & exports
 .adindex_work/
 adindex_output/
+adindex_handoff/
 
 # Python caches
 __pycache__/

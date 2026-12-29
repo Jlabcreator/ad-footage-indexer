@@ -60,7 +60,41 @@ pip install -e .
 
 ---
 
-## 安全三步走运行指南
+## 跨机双端协作指南（推荐：Windows 离线压代理 → Mac 纯净网络跑 Vertex AI Batch）
+
+当 600GB 原素材存放在 Windows 电脑、而云端凭证与纯净网络在 Mac 上时，使用 v0.2.0 便携交接流水线（Windows 端 **0 Google 登录、0 外网代理**，Mac 端 **0 600GB 原片挂载、0 FFmpeg 依赖**）：
+
+### Step A：Windows 本地离线压 ~5GB 便携交接包（自动 NVENC 硬编 + HDR→SDR + L1.5 pHash 去重）
+```powershell
+git clone https://github.com/Jlabcreator/ad-footage-indexer.git
+cd ad-footage-indexer
+# 双击或运行一键离线脚本（自动检测 Python>=3.10 与 FFmpeg，自动启用 NVIDIA NVENC）
+.\scripts\windows_l1_prep.ps1 -SourceDir "D:\你的600GB素材" -HandoffDir "D:\adindex_handoff"
+```
+跑完后在 Windows 启动内置只读局域网传包服务（比 SMB 稳 100 倍，支持断点续传）：
+```powershell
+.\.venv_l1\Scripts\python.exe scripts\windows_serve_handoff.py "D:\adindex_handoff" --port 8765
+```
+
+### Step B：Mac 一键拉回 ~5GB 交接包 + 隔离配置新号 GCP + 抽检与全量跑批
+```zsh
+# 1. 拉取 ~5GB 交接包（自动绕过本地代理，支持断点续传）
+python3 scripts/mac_pull_handoff.py http://<WINDOWS_LAN_IP>:8765 ~/adindex_handoff
+
+# 2. 为新 $300 GCP 账号创建隔离配置 + 7 天自动清理桶 + 最小权限 Service Account（零污染主号 gcloud）
+chmod +x scripts/mac_setup_isolated_gcp.sh
+./scripts/mac_setup_isolated_gcp.sh
+
+# 3. 抽检 20 条在线验货（无需原片、无需 FFmpeg）
+adindex sample --work-dir ~/adindex_handoff --count 20
+
+# 4. 提交全量 Vertex AI Batch（5折）并导出 SQLite/JSONL/NPZ/LanceDB Agent 数据包，跑完自动清空 GCS
+adindex cloud --work-dir ~/adindex_handoff --output-dir ./adindex_output
+```
+
+---
+
+## 安全三步走运行指南（单机全流程）
 
 ### Step 1：零花费扫盘 + 预估压缩体积与 GCP 账单
 ```bash

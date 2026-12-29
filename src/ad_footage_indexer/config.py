@@ -28,9 +28,16 @@ class ModelsConfig(BaseModel):
 
 
 class PreprocessConfig(BaseModel):
-    """Local CPU FFmpeg / OpenCV preprocessing parameters."""
+    """Local CPU/GPU FFmpeg & OpenCV preprocessing parameters."""
 
     workers: int = Field(default=0, ge=0)
+    encoder: Literal["auto", "nvenc", "videotoolbox", "libx264"] = "auto"
+    hw_max_sessions: int = Field(default=3, ge=1, le=16)
+    hdr_to_sdr: bool = True
+    l1_pre_dedup: bool = True
+    l1_pre_dedup_phash_distance: int = Field(default=4, ge=0, le=16)
+    l1_pre_dedup_max_duration_diff_sec: float = Field(default=2.5, ge=0.0, le=30.0)
+
     l2_video_height: int = Field(default=480, ge=240, le=1080)
     l2_video_fps: float = Field(default=2.0, gt=0.2, le=15.0)
     l2_video_crf: int = Field(default=30, ge=18, le=40)
@@ -85,6 +92,7 @@ class CloudConfig(BaseModel):
     batch_poll_interval_sec: int = Field(default=30, ge=5, le=300)
     batch_max_rows_per_job: int = Field(default=50000, ge=100, le=1000000)
     auto_cleanup_gcs: bool = True
+    export_lancedb: bool = True
     min_file_size_bytes: int = Field(default=10240, ge=0)
 
 

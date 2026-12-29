@@ -165,3 +165,77 @@ def cluster_retakes(
             )
 
     return assignments
+
+
+def select_l1_phash_pre_dedup(
+    items: list[tuple[str, str, LocalMediaMeta, LocalCVMetrics]],
+    max_distance: int = 4,
+    max_duration_diff_sec: float = 2.5,
+) -> dict[str, str]:
+    """Offline L1.5 conservative pHash pre-dedup before cloud upload.
+
+    Items are (asset_id, local_rel_path, media, cv).
+    Only merges near-identical burst retakes inside the exact same parent folder,
+    with identical media_type & orientation, pHash Hamming distance <= max_distance,
+    and (for videos) duration difference <= max_duration_diff_sec.
+
+    Returns a mapping {skipped_asset_id: representative_asset_id}.
+    """
+    n = len(items)
+    if n < 2 or max_distance < 0:
+        return {}
+
+    uf = _UnionFind(n)
+    groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    phashes: list[int | None] = []
+    for idx, (_aid, rel_path, media, cv) in enumerate(items):
+        phashes.append(_phash_int(cv.phash_hex))
+        norm_rel = rel_path.replace("\\", "/")
+        parent = norm_rel.rsplit("/", 1)[0] if "/" in norm_rel else ""
+        groups[(parent, media.media_type, media.orientation)].append(idx)
+
+    for idxs in groups.values():
+        valid = [i for i in idxs if phashes[i] is not None]
+        m = len(valid)
+        if m < 2:
+            continue
+        for a_pos in range(m):
+            ia = valid[a_pos]
+            ha = phashes[ia]
+            assert ha is not None
+            ma = items[ia][2]
+            for b_pos in range(a_pos + 1, m):
+                ib = valid[b_pos]
+                hb = phashes[ib]
+                assert hb is not None
+                if (ha ^ hb).bit_count() > max_distance:
+                    continue
+                mb = items[ib][2]
+                if ma.media_type == "video" and abs(ma.duration_sec - mb.duration_sec) > max_duration_diff_sec:
+                    continue
+                uf.union(ia, ib)
+
+    comp_map: dict[int, list[int]] = defaultdict(list)
+    for i in range(n):
+        comp_map[uf.find(i)].append(i)
+
+    def _l1_rep_key(i: int) -> tuple[Any, ...]:
+        aid, _rel, media, cv = items[i]
+        return (
+            0 if cv.is_black_or_blank else 1,
+            round(cv.sharpness_score, 2),
+            -round(cv.shake_score, 2),
+            media.width * media.height,
+            aid,
+        )
+
+    skipped_to_rep: dict[str, str] = {}
+    for members in comp_map.values():
+        if len(members) < 2:
+            continue
+        best_idx = max(members, key=_l1_rep_key)
+        rep_id = items[best_idx][0]
+        for i in members:
+            if i != best_idx:
+                skipped_to_rep[items[i][0]] = rep_id
+    return skipped_to_rep

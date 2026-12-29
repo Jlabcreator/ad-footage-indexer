@@ -98,6 +98,7 @@ class LocalMediaMeta(BaseModel):
     bitrate_kbps: int = 0
     codec: str = ""
     has_audio: bool = False
+    is_hdr: bool = False
     camera_exif_make: str = ""
     camera_exif_model: str = ""
     created_at: str = ""
@@ -350,6 +351,7 @@ class EnrichedAssetRecord(BaseModel):
     embedding_dim: int = 0
 
     # Provenance & escalation audit
+    l1_dedup_rep_id: str = ""
     l2_model: str = ""
     l3_escalated: bool = False
     l3_reasons: list[str] = Field(default_factory=list)

@@ -152,6 +152,7 @@ class ExportPaths:
     embeddings_index_path: Path
     summary_json_path: Path
     agent_guide_path: Path
+    lancedb_dir: Path | None = None
 
 
 def _build_summary(records: list[EnrichedAssetRecord]) -> dict[str, Any]:
@@ -171,6 +172,7 @@ def _build_summary(records: list[EnrichedAssetRecord]) -> dict[str, Any]:
     multi_clusters = {r.cluster_id for r in records if r.cluster_size > 1}
     escalated_cnt = sum(1 for r in records if r.l3_escalated)
     embedded_cnt = sum(1 for r in records if r.embedding_index >= 0)
+    l1_dedup_skipped_cnt = sum(1 for r in records if r.l1_dedup_rep_id)
 
     return {
         "total_assets": total,
@@ -182,6 +184,7 @@ def _build_summary(records: list[EnrichedAssetRecord]) -> dict[str, Any]:
         "total_video_duration_sec": round(sum(r.media.duration_sec for r in videos), 1),
         "total_clusters": len(clusters),
         "duplicate_retake_clusters": len(multi_clusters),
+        "l1_pre_dedup_skipped_count": l1_dedup_skipped_cnt,
         "l3_escalated_count": escalated_cnt,
         "l3_escalated_ratio": round(escalated_cnt / max(total, 1), 4),
         "embedded_count": embedded_cnt,
@@ -305,12 +308,75 @@ sim = float(vecs[id_to_row["vid_a"]] @ vecs[id_to_row["vid_b"]])
 """
 
 
+def _try_export_lancedb(
+    records: list[EnrichedAssetRecord],
+    matrix: np.ndarray,
+    id_to_row: dict[str, int],
+    output_dir: Path,
+) -> Path | None:
+    """Optionally export a LanceDB multimodal table (SQL scalar + vector hybrid search) if lancedb is installed."""
+    if not id_to_row or matrix.shape[0] == 0:
+        return None
+    try:
+        import lancedb
+    except ImportError:
+        return None
+
+    lance_dir = output_dir / "lancedb"
+    db = lancedb.connect(str(lance_dir))
+    rows: list[dict[str, Any]] = []
+    for rec in records:
+        row_idx = id_to_row.get(rec.asset_id)
+        if row_idx is None:
+            continue
+        a = rec.annotation
+        m = rec.media
+        c = rec.cv
+        rows.append(
+            {
+                "asset_id": rec.asset_id,
+                "local_abs_path": rec.local_abs_path,
+                "local_rel_path": rec.local_rel_path,
+                "media_type": m.media_type,
+                "orientation": m.orientation,
+                "duration_sec": float(m.duration_sec),
+                "sharpness_score": float(c.sharpness_score),
+                "shake_score": float(c.shake_score),
+                "category": a.category,
+                "brand": a.brand,
+                "model_visible": a.model_visible,
+                "model_inferred": a.model_inferred,
+                "sku_id": a.sku_id,
+                "ad_funnel_roles": ",".join(a.ad_funnel_roles),
+                "hook_score": int(a.hook_score),
+                "usable_score": int(a.usable_score),
+                "is_reject": bool(a.is_reject),
+                "best_segment_start_sec": float(a.best_segment_start_sec),
+                "best_segment_end_sec": float(a.best_segment_end_sec),
+                "shot_scale": a.shot_scale,
+                "camera_motion": a.camera_motion,
+                "lighting_mood": a.lighting_mood,
+                "vertical_crop_safe": bool(a.vertical_crop_safe),
+                "detailed_caption_zh": a.detailed_caption_zh,
+                "cluster_id": rec.cluster_id,
+                "cluster_size": int(rec.cluster_size),
+                "is_cluster_best": bool(rec.is_cluster_best),
+                "vector": matrix[row_idx].tolist(),
+            }
+        )
+    if not rows:
+        return None
+    db.create_table("assets", data=rows, mode="overwrite")
+    return lance_dir
+
+
 def export_agent_bundle(
     records: list[EnrichedAssetRecord],
     embeddings_by_id: dict[str, list[float]],
     output_dir: Path,
     embedding_model: str,
     embedding_dim: int,
+    export_lancedb: bool = False,
 ) -> ExportPaths:
     """Write the complete Agent bundle (JSONL + SQLite FTS5 + NPZ embeddings + summary + guide)."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -495,8 +561,14 @@ def export_agent_bundle(
     finally:
         conn.close()
 
-    # 4. Write summary.json and agent_guide.md
+    # 4. Optional LanceDB multimodal vector + scalar hybrid index
+    lancedb_dir: Path | None = None
+    if export_lancedb:
+        lancedb_dir = _try_export_lancedb(ordered_records, matrix, id_to_row, output_dir)
+
+    # 5. Write summary.json and agent_guide.md
     summary = _build_summary(ordered_records)
+    summary["lancedb_exported"] = lancedb_dir is not None
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     guide_path.write_text(
         _render_agent_guide(summary, embedding_model=embedding_model, embedding_dim=actual_dim),
@@ -511,4 +583,5 @@ def export_agent_bundle(
         embeddings_index_path=emb_idx_path,
         summary_json_path=summary_path,
         agent_guide_path=guide_path,
+        lancedb_dir=lancedb_dir,
     )

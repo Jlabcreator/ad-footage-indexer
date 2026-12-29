@@ -3,12 +3,69 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def to_portable_work_path(path: Path, work_dir: Path) -> str:
+    """Store work_dir-internal paths as OS-independent POSIX relative strings (e.g. proxies_l2/vid_x.mp4)."""
+    try:
+        rel = path.resolve().relative_to(work_dir.resolve())
+        return rel.as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def resolve_work_path(
+    work_dir: Path,
+    stored_path: str | None,
+    fallback_subdir: str = "",
+) -> Path | None:
+    """Resolve a stored proxy/contact-sheet path across Windows <-> macOS handoffs."""
+    if not stored_path:
+        return None
+    norm = stored_path.strip().replace("\\", "/")
+    if not norm:
+        return None
+
+    # 1. Preferred: relative path inside work_dir
+    is_abs = norm.startswith("/") or bool(_WIN_DRIVE_RE.match(norm))
+    if not is_abs:
+        cand = work_dir / Path(*norm.split("/"))
+        if cand.exists():
+            return cand
+        # Even if not yet created, return relative target unless fallback finds it
+        if fallback_subdir:
+            fb = work_dir / fallback_subdir / norm.rsplit("/", 1)[-1]
+            if fb.exists():
+                return fb
+        return cand
+
+    # 2. Same-OS legacy absolute path
+    direct = Path(stored_path)
+    if direct.exists():
+        return direct
+
+    # 3. Cross-OS handoff fallback: legacy Windows absolute path opened on macOS/Linux (or vice versa)
+    parts = [p for p in norm.split("/") if p]
+    for marker in ("proxies_l2", "contact_sheets", "proxies_l3"):
+        if marker in parts:
+            idx = parts.index(marker)
+            cand = work_dir.joinpath(*parts[idx:])
+            if cand.exists():
+                return cand
+    if fallback_subdir and parts:
+        fb = work_dir / fallback_subdir / parts[-1]
+        if fb.exists():
+            return fb
+    return direct
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -26,6 +83,7 @@ CREATE TABLE IF NOT EXISTS assets (
 
     media_meta_json TEXT,
     cv_metrics_json TEXT,
+    l1_dedup_rep_id TEXT,
     l2_proxy_local_path TEXT,
     l3_proxy_local_path TEXT,
     contact_sheet_local_path TEXT,
@@ -87,6 +145,10 @@ class StateStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Idempotent migration for existing state.db files created before v0.2.0
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(assets)").fetchall()}
+            if "l1_dedup_rep_id" not in cols:
+                conn.execute("ALTER TABLE assets ADD COLUMN l1_dedup_rep_id TEXT")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:

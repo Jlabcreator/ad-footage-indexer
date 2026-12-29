@@ -22,6 +22,18 @@ models:
 preprocess:
   # 本地并行预处理线程数（0 表示自动按 CPU 核心数分配）
   workers: 0
+  # 视频编码器：auto（自动探测 NVIDIA NVENC / Apple VideoToolbox，失败回落 libx264）
+  # 可选：auto / nvenc / videotoolbox / libx264
+  encoder: auto
+  # 消费级 NVIDIA 显卡（如 GTX/RTX 系列）NVENC 并发会话上限，防止超限报错
+  hw_max_sessions: 3
+  # 自动识别 10-bit HDR (HLG/PQ) 并安全转 SDR Rec.709，防画面发灰
+  hdr_to_sdr: true
+  # L1.5 本地离线 pHash 预去重：同目录近完全连拍只传最清晰 1 条上云，省 20%~35% 云端费用（导出时自动回填全部素材）
+  l1_pre_dedup: true
+  l1_pre_dedup_phash_distance: 4
+  l1_pre_dedup_max_duration_diff_sec: 2.5
+
   # L2 初筛代理规格（600GB 原片可压缩至约 3~8GB）
   l2_video_height: 480
   l2_video_fps: 2.0
@@ -29,7 +41,7 @@ preprocess:
   l2_image_max_dim: 1024
   l2_image_quality: 82
 
-  # L3 旗舰二审高清代理规格（仅对升级的 ~15% 素材生成）
+  # L3 旗舰二审高清代理规格（仅对升级的 ~15% 素材生成；跨机模式无原片时自动复用已上传 L2 代理）
   l3_video_height: 720
   l3_video_fps: 4.0
   l3_video_crf: 25
@@ -65,5 +77,7 @@ cloud:
   batch_max_rows_per_job: 50000
   # 全量导出成功后自动删除本次作业在 GCS 桶内生成的临时代理与 JSONL，避免持续存储费
   auto_cleanup_gcs: true
+  # 若本机安装了 lancedb，导出时同步写入 adindex_output/lancedb 供下游混剪混合检索
+  export_lancedb: true
   # 跳过过小/隐藏/损坏文件
   min_file_size_bytes: 10240

@@ -6,9 +6,11 @@ import json
 import math
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,83 @@ from ad_footage_indexer.config import PreprocessConfig
 from ad_footage_indexer.schemas import LocalCVMetrics, LocalMediaMeta
 
 EXIF_TAG_MAP = {v: k for k, v in ExifTags.TAGS.items()}
+_HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+
+
+@lru_cache(maxsize=8)
+def _probe_encoder_works(ffmpeg_bin: str, encoder_name: str) -> bool:
+    """Verify a hardware/software H.264 encoder can encode a dummy frame on this machine."""
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=128x128:d=0.1",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder_name,
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        return proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def resolve_video_encoder(ffmpeg_bin: str, requested: str = "auto") -> str:
+    """Pick the fastest verified H.264 encoder available (NVENC -> VideoToolbox -> libx264)."""
+    req = (requested or "auto").lower()
+    if req == "libx264":
+        return "libx264"
+    if req == "nvenc":
+        return "h264_nvenc" if _probe_encoder_works(ffmpeg_bin, "h264_nvenc") else "libx264"
+    if req == "videotoolbox":
+        return (
+            "h264_videotoolbox"
+            if _probe_encoder_works(ffmpeg_bin, "h264_videotoolbox")
+            else "libx264"
+        )
+    # Auto order: NVIDIA NVENC (Windows/Linux GPU) -> Apple VideoToolbox (macOS) -> CPU libx264
+    for cand in ("h264_nvenc", "h264_videotoolbox"):
+        if _probe_encoder_works(ffmpeg_bin, cand):
+            return cand
+    return "libx264"
+
+
+@lru_cache(maxsize=4)
+def ffmpeg_supports_hdr_tonemap(ffmpeg_bin: str) -> bool:
+    """Check whether FFmpeg has both zscale and tonemap filters compiled in."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-filters"],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        out = proc.stdout or ""
+        return (" zscale " in out) and (" tonemap " in out)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 @dataclass
@@ -93,7 +172,15 @@ def probe_video_meta(video_path: Path, ffprobe_bin: str = "ffprobe") -> LocalMed
         "-show_streams",
         str(video_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        timeout=30,
+    )
     info = json.loads(proc.stdout or "{}")
     streams = info.get("streams") or []
     fmt = info.get("format") or {}
@@ -141,6 +228,8 @@ def probe_video_meta(video_path: Path, ffprobe_bin: str = "ffprobe") -> LocalMed
     created_at = str(fmt_tags.get("creation_time") or tags.get("creation_time") or "")
     cam_make = str(fmt_tags.get("com.apple.quicktime.make") or fmt_tags.get("make") or "")
     cam_model = str(fmt_tags.get("com.apple.quicktime.model") or fmt_tags.get("model") or "")
+    color_transfer = str(vstream.get("color_transfer") or "").lower()
+    is_hdr = color_transfer in _HDR_TRANSFERS
 
     return LocalMediaMeta(
         media_type="video",
@@ -154,6 +243,7 @@ def probe_video_meta(video_path: Path, ffprobe_bin: str = "ffprobe") -> LocalMed
         bitrate_kbps=bitrate_bps // 1000,
         codec=str(vstream.get("codec_name") or ""),
         has_audio=astream is not None,
+        is_hdr=is_hdr,
         camera_exif_make=cam_make.strip(),
         camera_exif_model=cam_model.strip(),
         created_at=created_at.strip(),
@@ -395,29 +485,33 @@ def analyze_video_cv(video_path: Path, max_samples: int = 10) -> tuple[LocalCVMe
     return metrics, frames
 
 
-def transcode_video_proxy(
-    src_path: Path,
-    dst_path: Path,
-    target_height: int,
-    target_fps: float,
-    crf: int,
-    ffmpeg_bin: str = "ffmpeg",
-) -> Path:
-    """Transcode a raw camera/PC video clip to a tiny silent MP4 proxy for Vertex AI Batch."""
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    # Keep aspect ratio, enforce even dimensions for yuv420p compatibility (handles 10-bit camera clips)
-    vf = f"scale=-2:'min(ih,{target_height})',fps={target_fps},scale=trunc(iw/2)*2:trunc(ih/2)*2"
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(src_path),
-        "-an",
-        "-vf",
-        vf,
+def _encoder_ffmpeg_args(encoder: str, crf: int) -> list[str]:
+    if encoder == "h264_nvenc":
+        return [
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-rc",
+            "vbr",
+            "-cq",
+            str(crf),
+            "-b:v",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    if encoder == "h264_videotoolbox":
+        vt_q = max(35, min(75, 100 - crf * 2))
+        return [
+            "-c:v",
+            "h264_videotoolbox",
+            "-q:v",
+            str(vt_q),
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    return [
         "-c:v",
         "libx264",
         "-preset",
@@ -428,12 +522,88 @@ def transcode_video_proxy(
         "yuv420p",
         "-threads",
         "2",
-        "-movflags",
-        "+faststart",
-        str(dst_path),
     ]
-    subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=180)
-    return dst_path
+
+
+def transcode_video_proxy(
+    src_path: Path,
+    dst_path: Path,
+    target_height: int,
+    target_fps: float,
+    crf: int,
+    ffmpeg_bin: str = "ffmpeg",
+    encoder: str = "libx264",
+    is_hdr: bool = False,
+    hdr_to_sdr: bool = True,
+    hw_semaphore: threading.Semaphore | None = None,
+) -> Path:
+    """Transcode a raw camera/PC video clip to a tiny silent MP4 proxy for Vertex AI Batch.
+
+    Supports GPU acceleration (NVENC / VideoToolbox) + HDR->SDR tonemapping with automatic safe
+    per-clip fallback to SDR libx264 so exotic codecs never stall a 600GB batch.
+    """
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    base_vf = f"scale=-2:'min(ih,{target_height})',fps={target_fps},scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    use_hdr_filter = is_hdr and hdr_to_sdr and ffmpeg_supports_hdr_tonemap(ffmpeg_bin)
+    hdr_vf = (
+        f"zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+        f"tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,{base_vf}"
+    )
+
+    attempts: list[tuple[str, str]] = []
+    if use_hdr_filter:
+        attempts.append((encoder, hdr_vf))
+    attempts.append((encoder, base_vf))
+    if encoder != "libx264":
+        attempts.append(("libx264", base_vf))
+
+    last_err: Exception | None = None
+    for enc, vf in attempts:
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src_path),
+            "-an",
+            "-vf",
+            vf,
+            *_encoder_ffmpeg_args(enc, crf),
+            "-movflags",
+            "+faststart",
+            str(dst_path),
+        ]
+        use_sem = hw_semaphore is not None and enc == "h264_nvenc"
+        try:
+            if use_sem and hw_semaphore is not None:
+                with hw_semaphore:
+                    subprocess.run(
+                        cmd,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=180,
+                    )
+            else:
+                subprocess.run(
+                    cmd,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=180,
+                )
+            return dst_path
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            continue
+    assert last_err is not None
+    raise last_err
 
 
 def transcode_image_proxy(
@@ -490,6 +660,8 @@ def preprocess_single_asset(
     cfg: PreprocessConfig,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
+    encoder: str | None = None,
+    hw_semaphore: threading.Semaphore | None = None,
 ) -> PreprocessResult:
     """Run full L1 preprocessing for one video or image asset."""
     asset_id = asset["asset_id"]
@@ -502,6 +674,7 @@ def preprocess_single_asset(
     try:
         if media_type == "video":
             meta = probe_video_meta(src_path, ffprobe_bin=ffprobe_bin)
+            enc = encoder or resolve_video_encoder(ffmpeg_bin, cfg.encoder)
             l2_proxy = l2_dir / f"{asset_id}.mp4"
             if not l2_proxy.exists():
                 transcode_video_proxy(
@@ -511,6 +684,10 @@ def preprocess_single_asset(
                     target_fps=cfg.l2_video_fps,
                     crf=cfg.l2_video_crf,
                     ffmpeg_bin=ffmpeg_bin,
+                    encoder=enc,
+                    is_hdr=meta.is_hdr,
+                    hdr_to_sdr=cfg.hdr_to_sdr,
+                    hw_semaphore=hw_semaphore,
                 )
             cv_metrics, sampled_frames = analyze_video_cv(l2_proxy)
             cs_path = cs_dir / f"{asset_id}.webp"
@@ -557,14 +734,28 @@ def build_l3_proxy_for_asset(
     work_dir: Path,
     cfg: PreprocessConfig,
     ffmpeg_bin: str = "ffmpeg",
+    source_root: Path | None = None,
+    encoder: str | None = None,
+    hw_semaphore: threading.Semaphore | None = None,
 ) -> Path:
     """Create higher-fidelity proxy for L3 frontier re-verification (720p@4fps or 1600px WebP)."""
     asset_id = asset["asset_id"]
     src_path = Path(asset["local_abs_path"])
+    if not src_path.exists() and source_root is not None and asset.get("local_rel_path"):
+        cand = source_root / Path(*str(asset["local_rel_path"]).replace("\\", "/").split("/"))
+        if cand.exists():
+            src_path = cand
     l3_dir = work_dir / "proxies_l3"
     if asset["media_type"] == "video":
         dst = l3_dir / f"{asset_id}.mp4"
         if not dst.exists():
+            enc = encoder or resolve_video_encoder(ffmpeg_bin, cfg.encoder)
+            is_hdr = False
+            if asset.get("media_meta_json"):
+                try:
+                    is_hdr = LocalMediaMeta.model_validate_json(asset["media_meta_json"]).is_hdr
+                except Exception:  # noqa: BLE001
+                    is_hdr = False
             transcode_video_proxy(
                 src_path,
                 dst,
@@ -572,6 +763,10 @@ def build_l3_proxy_for_asset(
                 target_fps=cfg.l3_video_fps,
                 crf=cfg.l3_video_crf,
                 ffmpeg_bin=ffmpeg_bin,
+                encoder=enc,
+                is_hdr=is_hdr,
+                hdr_to_sdr=cfg.hdr_to_sdr,
+                hw_semaphore=hw_semaphore,
             )
         return dst
     dst = l3_dir / f"{asset_id}.webp"
@@ -591,13 +786,24 @@ def preprocess_batch_parallel(
     cfg: PreprocessConfig,
     on_complete: Callable[[PreprocessResult], None] | None = None,
 ) -> list[PreprocessResult]:
-    """Run L1 preprocessing across all assets using a parallel thread pool."""
+    """Run L1 preprocessing across all assets using a parallel thread pool with HW encoder awareness."""
     ffmpeg_bin, ffprobe_bin = ensure_ffmpeg_available()
+    encoder = resolve_video_encoder(ffmpeg_bin, cfg.encoder)
+    hw_sem = threading.Semaphore(cfg.hw_max_sessions) if encoder == "h264_nvenc" else None
     workers = cfg.resolved_workers()
     results: list[PreprocessResult] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [
-            pool.submit(preprocess_single_asset, a, work_dir, cfg, ffmpeg_bin, ffprobe_bin)
+            pool.submit(
+                preprocess_single_asset,
+                a,
+                work_dir,
+                cfg,
+                ffmpeg_bin,
+                ffprobe_bin,
+                encoder,
+                hw_sem,
+            )
             for a in assets
         ]
         for fut in as_completed(futs):
